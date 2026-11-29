@@ -16808,7 +16808,7 @@ local gojo = { tools = {}, on = false }
 			BlueMax = Enum.KeyCode.Z, RedMax = Enum.KeyCode.C, HollowPurple = Enum.KeyCode.V },
 		UltGain = { RapidPunches = 8, TwoFoldKick = 6, ReversalRed = 10, LapseBlue = 10 }, -- bar % when the move lands on an NPC
 		DummyHealth = 100000,
-		Net = { Url = "", Room = "gojo-room-1", Poll = 0.35, StunTime = 1.5, Cleanup = 15, MaxAge = 8 }, -- Firebase online (Url empty = off)
+		Net = { Url = "https://gojo-42796-default-rtdb.firebaseio.com", Room = "gojo-room-1", Poll = 0.35, StunTime = 1.5, Cleanup = 15, MaxAge = 8 }, -- Firebase online (Url empty = off)
 		Ult = {
 			AwakenTime = 45, AwakenCd = 1,                       -- seconds the awakened mode lasts (the bar drains)
 			SpecialCost = 5, SpecialRange = 30, SpecialCd = 3,    -- Special: 5% of the bar, NPC within 30 studs
