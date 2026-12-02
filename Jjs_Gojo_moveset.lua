@@ -3987,7 +3987,7 @@ local CONFIG = {
 	KnockUnanchored = true,  -- golpes tambem empurram partes soltas (unanchored)
 
 	-- PvP entre 2 jogadores com este script (relay via Firebase Realtime Database). Sem dano: so efeitos.
-	Pvp = false,          -- off: its handlers were built for the removed abilities
+	Pvp = true,
 	PvpUrl = "https://jjs-multiplayer-default-rtdb.firebaseio.com", -- URL do seu Firebase Realtime Database, sem / no final
 	PvpRoom = "DuaKNoIsTheGoatBetterThanDiddy",  -- mesmo codigo nos 2 (so letras e numeros, 4-32)
 	PvpNear = 80,            -- so fala com o relay se tiver outro jogador a ate X studs (economiza requests)
@@ -16808,7 +16808,7 @@ local gojo = { tools = {}, on = false }
 			BlueMax = Enum.KeyCode.Z, RedMax = Enum.KeyCode.C, HollowPurple = Enum.KeyCode.V },
 		UltGain = { RapidPunches = 8, TwoFoldKick = 6, ReversalRed = 10, LapseBlue = 10 }, -- bar % when the move lands on an NPC
 		DummyHealth = 100000,
-		Net = { Url = "https://gojo-42796-default-rtdb.firebaseio.com", Room = "gojo-room-1", Poll = 0.35, StunTime = 1.5, Cleanup = 15, MaxAge = 8 }, -- Firebase online (Url empty = off)
+		Net = { StunTime = 1.5 }, -- online runs on the PvP system (CONFIG.PvpUrl / PvpRoom)
 		Ult = {
 			AwakenTime = 45, AwakenCd = 1,                       -- seconds the awakened mode lasts (the bar drains)
 			SpecialCost = 5, SpecialRange = 30, SpecialCd = 3,    -- Special: 5% of the bar, NPC within 30 studs
@@ -17334,14 +17334,15 @@ local gojo = { tools = {}, on = false }
 		end)
 
 		ctl.step = function(el)
-			if released then return end
-			if not model.Parent or not mroot.Parent then release(nil, false) return end
-			if real and nh.Health <= 0 and holding then release(Vector3.zero, false) return end -- died: let it drop
-			if CONFIG.OwnershipTrick and not ownsPart(mroot) then boostSimulation() end
-			while events[idx] and events[idx].t <= el and not released do
+			if not released then
+				if not model.Parent or not mroot.Parent then release(nil, false) end
+				if not released and real and nh.Health <= 0 and holding then release(Vector3.zero, false) end -- died: let it drop
+				if not released and CONFIG.OwnershipTrick and not ownsPart(mroot) then boostSimulation() end
+			end
+			while events[idx] and events[idx].t <= el do -- damage / hit anim / shake still run after the NPC was released or launched
 				local e = events[idx]
 				idx += 1
-				handle(e, el)
+				if not (released and (e.mode == "hold" or e.mode == "free" or e.mode == "launch")) then pcall(handle, e, el) end
 			end
 			if released or not holding then return end
 			local a = math.clamp((el - tStart) / blend, 0, 1)
@@ -18425,40 +18426,20 @@ local gojo = { tools = {}, on = false }
 	end
 
 	---------------------------------------------------------------------
-	-- ONLINE (Firebase Realtime Database): people running this script see your moves.
-	--   Players with the script hit by a move are only STUNNED (no damage, no ragdoll). NPC damage stays local.
-	--   Setup: getgenv().GOJO_NET = { Url = "https://YOUR-PROJECT-default-rtdb.firebaseio.com", Room = "my-room" } before running,
-	--   or fill GCFG.Net.Url above. Empty Url = online off.
+	-- ONLINE: runs on the PvP system at the end of this file (Firebase). Every animation you play is shown to the others
+	-- (walk, run, dash, punches, abilities...), M1 hits react / knock back players with the script, and my abilities
+	-- (orbs, red line, purple, explosions) are replayed for them. Players hit by an ABILITY are only stunned
+	-- (no damage, no ragdoll). NPC damage stays on your own screen.
 	---------------------------------------------------------------------
-	local HttpService = game:GetService("HttpService")
 	local NCFG = GCFG.Net
-	do
-		local ov = genv.GOJO_NET
-		if type(ov) == "table" then
-			for k, v in pairs(ov) do NCFG[k] = v end
-		end
-	end
-	local httpFn = request or http_request or (syn and syn.request) or (http and http.request)
-	Net.on = false
-	local function base()
-		return (tostring(NCFG.Url):gsub("/+$", "")) .. "/gojo/" .. tostring(NCFG.Room)
-	end
-	local function http(method, url, body)
-		if not httpFn then return nil end
-		local ok, res = pcall(httpFn, { Url = url, Method = method, Headers = { ["Content-Type"] = "application/json" }, Body = body })
-		if ok and type(res) == "table" and (res.Success or (res.StatusCode and res.StatusCode >= 200 and res.StatusCode < 300)) then
-			return res.Body or ""
-		end
-		return nil
-	end
-	local function r2(n) return math.floor(n * 100 + 0.5) / 100 end
+	state.gojoNet = Net
 
 	-- ---------- stun (never damage, never ragdoll) ----------
 	function Net.nearMe(pos, r)
 		local _, _, root = getRig()
 		return root ~= nil and (root.Position - pos).Magnitude <= r
 	end
-	function Net.stun(sec)
+	function Net.stun(sec, quiet)
 		local _, hum, root = getRig()
 		if not root or not hum or hum.Health <= 0 then return end
 		local now = os.clock()
@@ -18476,7 +18457,11 @@ local gojo = { tools = {}, on = false }
 				hum.JumpHeight = jh
 			end)
 		end)
-		say("stunned")
+		if not quiet then -- small flinch (no ragdoll)
+			pcall(function()
+				if not play("NpcHit3", function() refreshAir() end, "action") then playNpcAnim(lp.Character, "NpcHit3") end
+			end)
+		end
 	end
 	function Net.stunNear(pos, r)
 		if Net.nearMe(pos, r) then Net.stun() end
@@ -18489,58 +18474,7 @@ local gojo = { tools = {}, on = false }
 		end
 	end))
 
-	-- ---------- replay another player's animation on their character (only you see it) ----------
-	local remotePlaying = setmetatable({}, { __mode = "k" })
-	local function remoteAnim(char, anim)
-		local hum = char:FindFirstChildOfClass("Humanoid")
-		if not hum or hum.RigType ~= Enum.HumanoidRigType.R6 or not anim.frames then return end
-		if remotePlaying[char] then remotePlaying[char]() end
-		local motors = state.collectMotors(char, anim.joints)
-		local detached = {}
-		for _, d in ipairs(hum:GetChildren()) do
-			if d:IsA("Animator") then
-				detached[#detached + 1] = d
-				d.Parent = nil
-			end
-		end
-		local frames, idx, acc, last = anim.frames, 1, 0, nil
-		local conn
-		local stopped = false
-		local function stop()
-			if stopped then return end
-			stopped = true
-			if conn then conn:Disconnect() end
-			for _, m in pairs(motors) do pcall(function() m.Transform = CFrame.new() end) end
-			pcall(function()
-				for _, a in ipairs(hum:GetChildren()) do
-					if a:IsA("Animator") then a:Destroy() end
-				end
-				for _, a in ipairs(detached) do a.Parent = hum end
-			end)
-			if remotePlaying[char] == stop then remotePlaying[char] = nil end
-		end
-		remotePlaying[char] = stop
-		conn = RunService.Heartbeat:Connect(function(dt)
-			if not char.Parent or hum.Health <= 0 then stop() return end
-			acc = acc + dt
-			while frames[idx] and acc >= frames[idx].dt do
-				acc = acc - frames[idx].dt
-				last = frames[idx]
-				idx = idx + 1
-			end
-			local nxt = frames[idx]
-			if not nxt then stop() return end
-			if last then
-				local al = math.clamp(acc / math.max(nxt.dt, 1e-6), 0, 1)
-				for name, cf in pairs(nxt.j) do
-					local m, from = motors[name], last.j[name]
-					if m and from then m.Transform = from:Lerp(cf, al) end
-				end
-			end
-		end)
-	end
-
-	-- ---------- receive ----------
+	-- ---------- receive: the animation + recorded effects already arrive through the normal anim sync ----------
 	local ZONES = { -- normal moves: who gets stunned (a line in front of the caster)
 		RapidPunches = { delay = 0.5, len = 22, rad = 7 },
 		TwoFoldKick = { delay = 0.35, len = 9, rad = 6 },
@@ -18562,8 +18496,8 @@ local gojo = { tools = {}, on = false }
 		task.delay(anim and anim.total or 2, function() rctx.finished = true end)
 	end
 	function Net.receive(ev)
-		if type(ev) ~= "table" or ev.u == lp.UserId then return end
-		local plr = Players:GetPlayerByUserId(tonumber(ev.u) or 0)
+		if type(ev) ~= "table" or ev.from == lp.UserId then return end
+		local plr = Players:GetPlayerByUserId(tonumber(ev.from) or 0)
 		local char = plr and plr.Character
 		local root = char and char:FindFirstChild("HumanoidRootPart")
 		local def = MOVES[ev.k]
@@ -18571,13 +18505,7 @@ local gojo = { tools = {}, on = false }
 		local animName = def.scripted and def.anim or ((ev.m == 1 and def.miss) or def.hit)
 		local anim = ANIMS[animName]
 		if not anim then return end
-		remoteAnim(char, anim)
-		for _, e in ipairs(anim.fx or {}) do -- the recorded effects, on their character
-			task.delay(e.t, function()
-				if char.Parent and root.Parent and fxAllowed(e) then pcall(spawnFx, e, char, root) end
-			end)
-		end
-		for _, e in ipairs(anim.fxLate or {}) do
+		for _, e in ipairs(anim.fxLate or {}) do -- effects that fire after the anim ends
 			task.delay(e.t, function()
 				if char.Parent and root.Parent then spawnLate(e, char, flatCF(root.CFrame), root.CFrame, true) end
 			end)
@@ -18597,62 +18525,17 @@ local gojo = { tools = {}, on = false }
 		end
 	end
 
-	-- ---------- send ----------
+	-- ---------- send (through the PvP queue) ----------
+	local function r2(n) return math.floor(n * 100 + 0.5) / 100 end
 	function Net.send(key, extra)
-		if not Net.on then return end
+		if not (PVP.post and PVP.near and PVP.near()) then return end -- only when someone with the script is nearby
 		local _, _, root = getRig()
 		if not root then return end
 		local f = flatCF(root.CFrame)
 		local p, l = f.Position, f.LookVector
-		local ev = { u = lp.UserId, k = key, t = os.time(), ox = r2(p.X), oy = r2(p.Y), oz = r2(p.Z), lx = r2(l.X), lz = r2(l.Z) }
+		local ev = { t = "g", k = key, ox = r2(p.X), oy = r2(p.Y), oz = r2(p.Z), lx = r2(l.X), lz = r2(l.Z) }
 		for k, v in pairs(extra or {}) do ev[k] = (type(v) == "number") and r2(v) or v end
-		task.spawn(function()
-			local body = http("POST", base() .. "/events.json", HttpService:JSONEncode(ev))
-			if body and body ~= "" then
-				local okD, d = pcall(function() return HttpService:JSONDecode(body) end)
-				if okD and type(d) == "table" and d.name then
-					task.delay(NCFG.Cleanup, function() http("DELETE", base() .. "/events/" .. d.name .. ".json") end) -- keeps the database tiny
-				end
-			end
-		end)
-	end
-
-	-- ---------- poll ----------
-	function Net.poll()
-		local lastKey
-		while Net.on do
-			local url = base() .. "/events.json?orderBy=%22%24key%22" .. (lastKey and ("&startAt=%22" .. lastKey .. "%22") or "&limitToLast=1")
-			local body = http("GET", url)
-			if body and body ~= "" then
-				if body == "null" then
-					lastKey = lastKey or "-" -- empty database: everything from now on is new
-				else
-					local okD, data = pcall(function() return HttpService:JSONDecode(body) end)
-					if okD and type(data) == "table" then
-						local keys = {}
-						for k in pairs(data) do keys[#keys + 1] = k end
-						table.sort(keys)
-						for _, k in ipairs(keys) do
-							if lastKey ~= nil and k ~= lastKey then -- the first poll only remembers the newest key (no old events)
-								local ev = data[k]
-								if type(ev) == "table" and math.abs(os.time() - (tonumber(ev.t) or 0)) <= NCFG.MaxAge then
-									pcall(Net.receive, ev)
-								end
-							end
-							lastKey = k
-						end
-					end
-				end
-			end
-			task.wait(NCFG.Poll)
-		end
-	end
-	if tostring(NCFG.Url) ~= "" and httpFn then
-		Net.on = true
-		task.spawn(Net.poll)
-		print("[Gojo] online: room " .. tostring(NCFG.Room))
-	else
-		print("[Gojo] online is OFF (set getgenv().GOJO_NET = { Url = \"https://...firebaseio.com\", Room = \"name\" } before running)")
+		PVP.post(ev)
 	end
 
 	---------------------------------------------------------------------
@@ -20208,6 +20091,8 @@ end
 		})
 	end
 
+	PVP.post = post
+	PVP.near = peerNear
 	PVP.anim = function(name)
 		local a = ANIMS[name]
 		if not a or ANIM_SKIP[name] or not peerNear() then return end
@@ -20222,97 +20107,12 @@ end
 	PVP.impact = function(name) -- impacto de uma variante no ar: os outros veem as particulas/sons do impacto
 		if peerNear() then post({ t = "impact", name = name }) end
 	end
-	PVP.domain = function(cf0, dur)
-		if not peerNear() then return end
-		local p, l = cf0.Position, cf0.LookVector
-		post({ t = "domain", p = { p.X, p.Y, p.Z }, l = { l.X, l.Z }, dur = dur })
-	end
-	PVP.onDomain = function(ev)
-		local _, c = plrChar(ev.from)
-		if not c or not ev.p or not ev.l or not state.domainRun then return end
-		local pos = Vector3.new(ev.p[1], ev.p[2], ev.p[3])
-		state.domainRun(CFrame.lookAt(pos, pos + Vector3.new(ev.l[1], 0, ev.l[2])), c, ev.dur or CONFIG.DomainDuration, false)
-	end
 	PVP.animStop = function() -- nothing playing anymore: others go back to the normal pose
 		state.lastLoopName = nil
 		if peerNear() then post({ t = "animstop" }) end
 	end
 
-	-- Crushing Blow: jogador mais perto dentro do alcance vira o alvo
-	PVP.crushPlayer = function(root)
-		local best, bd
-		for _, p in ipairs(Players:GetPlayers()) do
-			local r = p ~= lp and p.Character and PVP.peerOk(p) and PVP.peerBody(p.Character) or nil
-			if r and not state.inFront(root, r, CONFIG.AimCone) then r = nil end
-			local h = p.Character and state.stubHum(p.Character)
-			if r and h then
-				local d = (r.Position - root.Position).Magnitude
-				if d <= CONFIG.CrushRange and (not bd or d < bd) then best, bd = { plr = p, root = r }, d end
-			end
-		end
-		if not best and CONFIG.PvpDebug then notify("PvP: no player within CrushRange") end
-		return best
-	end
-
-	PVP.cursedPlayer = function(root)
-		local best, bd
-		for _, p in ipairs(Players:GetPlayers()) do
-			if p ~= lp and p.Character and PVP.peerOk(p) then -- so quem usa este script (reanimado conta)
-				local r = PVP.peerBody(p.Character)
-				if r and not state.inFront(root, r, CONFIG.AimCone) then r = nil end
-				local h = state.stubHum(p.Character)
-				if r and h then
-					local d = (r.Position - root.Position).Magnitude
-					if d <= CONFIG.CursedRange and (not bd or d < bd) then best, bd = { plr = p, root = r, char = p.Character }, d end
-				end
-			end
-		end
-		return best
-	end
-	PVP.cursed = function(plr)
-		local spd = CONFIG.CursedSpeed or 1
-		local hits = {}
-		for i, h in ipairs(CURSED_HITS) do hits[i] = h / spd end
-		post({ t = "cursed", to = plr.UserId, hold = CONFIG.CursedHoldDist, grab = CONFIG.CursedGrabAt / spd, dur = CONFIG.CursedHoldTime / spd, hits = hits, idx = CURSED_IDX })
-	end
-	PVP.fuga = function(plr)
-		post({ t = "fuga", to = plr.UserId, dur = CONFIG.FugaBlackTime, rise = CONFIG.FugaRise, stay = CONFIG.FugaStay, height = CONFIG.FugaHeight })
-	end
-	PVP.rush = function(plr, S, dir, rd, tp)
-		post({ t = "rush", to = plr.UserId, P = { S = { S.X, S.Y, S.Z }, d = { dir.X, 0, dir.Z }, rd = rd, tp = tp } })
-	end
-	PVP.crush = function(tgt)
-		if CONFIG.PvpDebug then notify("PvP: crush sent to " .. tgt.plr.Name) end
-		post({ t = "crush", to = tgt.plr.UserId, rel = CONFIG.CrushRelease, s = { CONFIG.CrushSlam1, CONFIG.CrushSlam2 } })
-	end
-
-	-- segura o MEU personagem na frente do atacante. Nao usa Weld: o Weld funde minha peca com a assembly do atacante,
-	-- eu perco a simulacao do meu proprio root e ele fica parado no lugar (parecia ancorado). Aqui eu mesmo movo meu root
-	-- (replica pra todo mundo) com suavizacao, e nunca deixo ele abaixo do chao (noclip + queda = morrer).
-	local function holdFront(char, aroot, root, off, alpha)
-		local target = aroot.CFrame * off
-		local p = target.Position
-		local params = RaycastParams.new()
-		params.FilterType = Enum.RaycastFilterType.Exclude
-		local ign = { char }
-		local ach = aroot:FindFirstAncestorOfClass("Model")
-		if ach then ign[2] = ach end
-		params.FilterDescendantsInstances = ign
-		params.RespectCanCollide = true
-		local r = workspace:Raycast(Vector3.new(p.X, aroot.Position.Y + 4, p.Z), Vector3.new(0, -120, 0), params)
-		if r and p.Y < r.Position.Y + 3 then
-			target = CFrame.new(p.X, r.Position.Y + 3, p.Z) * target.Rotation
-		end
-		pcall(function()
-			root.CFrame = root.CFrame:Lerp(target, alpha or 0.7)
-			root.AssemblyLinearVelocity = Vector3.zero
-			root.AssemblyAngularVelocity = Vector3.zero
-		end)
-	end
-
 	-- ---------- lado de quem apanha ----------
-	local crushedBy = {} -- userId de quem me agarrou (so pra nao duplicar o efeito da batida no chao)
-
 	-- pedrinhas do impacto embaixo de quem levou o golpe (igual o efeito dos NPCs)
 	local function impact(char, part, scale)
 		if not part or not part.Parent then return end
@@ -20401,35 +20201,6 @@ end
 		task.delay(CONFIG.PvpKnockTime, restore)
 	end
 
-	local function pvpCounter(atkId, atkRoot)
-		local _, hum, root = getRig()
-		if not root then return false end
-		manji.cur = nil
-		boostFor(4)
-		local to = atkRoot.Position - root.Position
-		local flat = Vector3.new(to.X, 0, to.Z)
-		if flat.Magnitude > 0.05 then
-			root.CFrame = CFrame.lookAt(root.Position, root.Position + flat.Unit)
-		end
-		local started = play("ManjiCounter", function() refreshAir() end, "action")
-		if not started then return false end
-		manji.counterUntil = os.clock() + (ANIMS.ManjiCounter.total or 1)
-		local lf = -root.CFrame.RightVector
-		local left = Vector3.new(lf.X, 0, lf.Z)
-		left = left.Magnitude > 0.01 and left.Unit or Vector3.new(-1, 0, 0)
-		local front = flat.Magnitude > 0.05 and (root.Position + flat.Unit * 3.4) or root.Position
-		post({
-			t = "manji", to = atkId, delay = CONFIG.ManjiHitTime,
-			left = { left.X, 0, left.Z }, front = { front.X, front.Y, front.Z },
-		})
-		task.delay(CONFIG.ManjiHitTime, function()
-			if atkRoot.Parent then playSoundAt(atkRoot, HIT_SFX.Hit4) end
-			if state.ultGain then state.ultGain(CONFIG.ManjiUltGain) end
-			kickCamera(1.2)
-		end)
-		return true
-	end
-
 	local function onHit(ev)
 		local char = lp.Character
 		local root = bodyPart(char)
@@ -20452,11 +20223,6 @@ end
 		local lee = CONFIG.PvpLeeway + ((kind == "DashM1") and 10 or 0)
 		if to.Magnitude > range + lee then return end
 		if flat.Magnitude > 0.01 and flat.Unit:Dot(al) < cone then return end
-
-		-- Manji Kick armado: o golpe vira contra-ataque
-		if manji.cur and current == manji.cur and os.clock() <= manji.windowEnd and atkRoot then
-			if pvpCounter(ev.from, atkRoot) then return end
-		end
 
 		-- bloqueio: so vale se estou bloqueando e de frente pro atacante
 		local ml = root.CFrame.LookVector
@@ -20502,303 +20268,11 @@ end
 					end
 				end)
 			end
-			if big then
-				task.delay(0.25, function()
-					if root.Parent and not isDown(char) then
-						selfRagdoll(char, hum, root, push * CONFIG.Knockback * 1.2 + Vector3.new(0, CONFIG.Knockback * 0.5, 0), false)
-					end
-				end)
-			end
+			if big and state.gojoNet then state.gojoNet.stun(0.7, true) end -- strong hit: short stun, no ragdoll
 		end
 		post({ t = "res", to = ev.from, blocked = blocked, kind = kind, idx = ev.idx })
 	end
 
-	-- Manji Kick: fui contra-atacado -> me puxa pra frente dele e me joga pro lado esquerdo dele
-	local function onManji(ev)
-		local char = lp.Character
-		local root = bodyPart(char)
-		local hum = char and (char:FindFirstChildOfClass("Humanoid") or state.stubHum(char))
-		if not root or not hum or hum.Health <= 0 or isDown(char) then return end
-		cancelAll()
-		local left = Vector3.new(ev.left[1], 0, ev.left[3])
-		local front = Vector3.new(ev.front[1], root.Position.Y, ev.front[3])
-		local startPos = root.Position
-		if (Vector3.new(front.X - startPos.X, 0, front.Z - startPos.Z)).Magnitude > 1 then
-			task.spawn(function()
-				local t0 = os.clock()
-				while os.clock() - t0 < 0.12 do
-					RunService.Heartbeat:Wait()
-					if not root.Parent then return end
-					local p = startPos:Lerp(front, (os.clock() - t0) / 0.12)
-					pcall(function()
-						root.CFrame = CFrame.lookAt(p, Vector3.new(ev.front[1] - left.X, p.Y, ev.front[3] - left.Z))
-						root.AssemblyLinearVelocity = Vector3.zero
-					end)
-				end
-			end)
-		end
-		task.delay(ev.delay or 0.3, function()
-			if not root.Parent or isDown(char) then return end
-			playSoundAt(root, HIT_SFX.Hit4)
-			kickCamera(1.2)
-			selfRagdoll(char, hum, root, left * CONFIG.ManjiThrow + Vector3.new(0, 30, 0), false)
-			task.delay(0.2, function()
-				if not root.Parent then return end
-				pcall(function()
-					root.AssemblyLinearVelocity = Vector3.new(left.X * 28, -CONFIG.SlamSpeed, left.Z * 28)
-				end)
-				local params = RaycastParams.new()
-				params.FilterType = Enum.RaycastFilterType.Exclude
-				params.FilterDescendantsInstances = { char }
-				local t1 = os.clock()
-				while os.clock() - t1 < 0.8 do
-					RunService.Heartbeat:Wait()
-					if not root.Parent then return end
-					local r = workspace:Raycast(root.Position, Vector3.new(0, -6, 0), params)
-					if r and root.Position.Y - r.Position.Y < 3.4 then
-						groundBurst(r)
-						break
-					end
-				end
-			end)
-		end)
-	end
-
-	-- Crushing Blow: ele me segura na mao direita (a anim dele toca no personagem dele aqui) e bate no chao 2x
-	local function onCrush(ev)
-		local _, ach, aroot = plrChar(ev.from)
-		local arm = ach and state.findPart(ach, "Right Arm")
-		local char = lp.Character
-		local root = bodyPart(char)
-		local hum = char and (char:FindFirstChildOfClass("Humanoid") or state.stubHum(char))
-		if not aroot or not root or not hum or hum.Health <= 0 or isDown(char) then return end
-		cancelAll()
-		crushedBy[ev.from] = os.clock()
-		local restore = selfRagdoll(char, hum, root, Vector3.zero, false, true)
-		local saved = state.ncHold(char)
-		local function noCollide()
-			for p in pairs(saved) do
-				if p.Parent then p.CanCollide = false end
-			end
-		end
-		local slams = ev.s or { CONFIG.CrushSlam1, CONFIG.CrushSlam2 }
-		local nextSlam = 1
-		local t0 = os.clock()
-		local conn, stepConn
-		local rel = nil
-		-- posicao da mao dele; se a anim dele ainda nao tocou aqui (braco longe do corpo), usa um ponto na frente dele
-		local function fistCF()
-			if arm and arm.Parent and (arm.Position - aroot.Position).Magnitude < 8 then
-				return arm.CFrame * CFrame.new(0, -1.4, 0)
-			end
-			return aroot.CFrame * CFrame.new(1.5, 0, -3.5)
-		end
-		local function finish()
-			if conn then conn:Disconnect() conn = nil end
-			if stepConn then stepConn:Disconnect() stepConn = nil end
-			state.ncRelease(saved)
-			pcall(function() root.AssemblyLinearVelocity = Vector3.new(0, -30, 0) end)
-			task.delay(CONFIG.CrushStandDelay, function()
-				if restore then restore() end
-			end)
-		end
-		stepConn = RunService.Stepped:Connect(noCollide)
-		conn = RunService.Heartbeat:Connect(function()
-			local el = os.clock() - t0
-			if not aroot.Parent or not root.Parent or el >= (ev.rel or CONFIG.CrushRelease) then
-				finish()
-				return
-			end
-			local fist = fistCF()
-			if not rel then rel = captureRel(char, root) end
-			pcall(moveRel, rel, CFrame.new(fist.Position) * fist.Rotation)
-			while slams[nextSlam] and el >= slams[nextSlam] do
-				nextSlam += 1
-				local params = RaycastParams.new()
-				params.FilterType = Enum.RaycastFilterType.Exclude
-				params.FilterDescendantsInstances = { char, ach }
-				local r = workspace:Raycast(fist.Position + Vector3.new(0, 3, 0), Vector3.new(0, -12, 0), params)
-				if r then
-					groundBurst(r, 0.5)
-					breakGround(r, 1)
-				else
-					kickCamera(1.5)
-				end
-			end
-		end)
-	end
-
-	-- Cursed Strikes: ele me puxa pra frente dele, eu tomo os golpes (anim de hit) e sou solto em pe na frente dele
-	local function onCursed(ev)
-		local _, _, aroot = plrChar(ev.from)
-		local char = lp.Character
-		local root = bodyPart(char)
-		local hum = char and (char:FindFirstChildOfClass("Humanoid") or state.stubHum(char))
-		if not aroot or not root or not hum or hum.Health <= 0 or isDown(char) then return end
-		cancelAll()
-		crushedBy[ev.from] = os.clock()
-		local restore = selfRagdoll(char, hum, root, Vector3.zero, false, true, true)
-		if not restore then return end
-		local t0 = os.clock()
-		local hitI = 1
-		local hits, idxs = ev.hits or {}, ev.idx or {}
-		local conn
-		local nc = state.ncHold(char) -- sem colisao com o atacante enquanto seguro
-		local ncConn = RunService.Stepped:Connect(function()
-			for p in pairs(nc) do
-				if p.Parent then p.CanCollide = false end
-			end
-		end)
-		local function finish()
-			if conn then conn:Disconnect() conn = nil end
-			if ncConn then ncConn:Disconnect() ncConn = nil end
-			holdFront(char, aroot, root, CFrame.new(0, 0, -(ev.hold or 3.2)) * CFrame.Angles(0, math.pi, 0), 1)
-			state.ncRelease(nc)
-			restore(aroot.Position - root.Position, 0.3)
-		end
-		conn = RunService.Heartbeat:Connect(function()
-			local el = os.clock() - t0
-			if not aroot.Parent or not root.Parent or el >= (ev.dur or 3.1) then
-				finish()
-				return
-			end
-			if el >= (ev.grab or 0.55) then
-				holdFront(char, aroot, root, CFrame.new(0, 0, -(ev.hold or 3.2)) * CFrame.Angles(0, math.pi, 0), 0.7)
-			end
-			while hits[hitI] and el >= hits[hitI] do
-				local idx = idxs[hitI]
-				hitI += 1
-				if idx then
-					if not play("NpcHit" .. idx, function() refreshAir() end, "action") then playNpcAnim(char, "NpcHit" .. idx) end
-				end
-				kickCamera(idx == 4 and 1.0 or 0.35)
-			end
-		end)
-	end
-
-	-- Open(fuga) de outro jogador: meu corpo fica preto, a camera treme e eu subo com o feixe
-	local function onFuga(ev)
-		local char = lp.Character
-		local root = char and bodyPart(char)
-		local hum = char and (char:FindFirstChildOfClass("Humanoid") or state.stubHum(char))
-		if not root or not hum or hum.Health <= 0 or isDown(char) then return end
-		cancelAll()
-		pcall(state.blacken, char, ev.dur or 7)
-		state.shake(2.4, 1.0)
-		local restore = selfRagdoll(char, hum, root, Vector3.zero, false, true, true)
-		if not restore then return end
-		local rise, stay, height = ev.rise or 1.4, ev.stay or 0.6, ev.height or 35
-		local rel = captureRel(char, root)
-		local startCF = root.CFrame
-		local saved = state.ncHold(char)
-		local t0 = os.clock()
-		local conn
-		local function finish()
-			if conn then conn:Disconnect() conn = nil end
-			state.ncRelease(saved)
-			restore(nil, 0)
-		end
-		conn = RunService.Heartbeat:Connect(function()
-			local el = os.clock() - t0
-			if not root.Parent or el > rise + stay then
-				finish()
-				return
-			end
-			for p in pairs(saved) do
-				if p.Parent then p.CanCollide = false end
-			end
-			local a = math.clamp(el / rise, 0, 1)
-			a = 1 - (1 - a) * (1 - a)
-			pcall(moveRel, rel, startCF + Vector3.new(0, height * a, 0))
-		end)
-	end
-
-	-- Rush de outro jogador: a mesma coreografia (state.rushPath) roda no MEU personagem
-	local function onRush(ev)
-		local _, ach, aroot = plrChar(ev.from)
-		local char = lp.Character
-		local root = bodyPart(char)
-		local hum = char and (char:FindFirstChildOfClass("Humanoid") or state.stubHum(char))
-		if not aroot or not root or not hum or hum.Health <= 0 or isDown(char) then return end
-		local P = ev.P
-		if type(P) ~= "table" or not P.S or not P.d then return end
-		local S = Vector3.new(P.S[1], P.S[2], P.S[3])
-		local dir = Vector3.new(P.d[1], 0, P.d[3])
-		if dir.Magnitude < 0.01 then return end
-		dir = dir.Unit
-		local rd = P.rd or CONFIG.RushRunDist
-		local T = state.rushT
-		cancelAll()
-		crushedBy[ev.from] = os.clock()
-		local restore = selfRagdoll(char, hum, root, Vector3.zero, false, true, true)
-		if not restore then return end
-		local c0 = os.clock() - ((P.tp or 0.5) + (ev.age or 0) / 1000)
-		local saved = state.ncHold(char)
-		local function noCollide()
-			for p in pairs(saved) do
-				if p.Parent then p.CanCollide = false end
-			end
-		end
-		local stepConn = RunService.Stepped:Connect(noCollide)
-		local weld
-		local flags = {}
-		local conn
-		local function hitAnim()
-			if not play("NpcRush", function() refreshAir() end, "action") then playNpcAnim(char, "NpcRush") end
-		end
-		local function hitFx()
-			local e = ANIMS.Rush.hitFx
-			if e and CONFIG.Effects and root.Parent then pcall(spawnFx, e, char, root) end
-		end
-		local function once(key, cond, fn)
-			if cond and not flags[key] then
-				flags[key] = true
-				fn()
-			end
-		end
-		local function finish()
-			if conn then conn:Disconnect() conn = nil end
-			if stepConn then stepConn:Disconnect() stepConn = nil end
-			if weld then weld:Destroy() weld = nil end
-			state.ncRelease(saved)
-			restore(aroot.Position - root.Position, 0.3)
-		end
-		conn = RunService.Heartbeat:Connect(function()
-			local t = os.clock() - c0
-			if not aroot.Parent or not root.Parent or hum.Health <= 0 or t >= T.SlamEnd + 0.5 then
-				finish()
-				return
-			end
-			if t < T.Kick then return end
-			local _, off = state.rushPath(S, dir, rd, t)
-			if not flags.impact then
-				holdFront(char, aroot, root, CFrame.new(0, off, -CONFIG.RushHold) * CFrame.Angles(0, math.pi, 0), 0.75)
-			end
-			once("kick", t >= T.Kick, function() hitAnim() hitFx() state.shake(0.9, 0.2) end)
-			once("up", t >= T.UpStart, function() hitAnim() hitFx() state.shake(0.8, 0.25) end)
-			once("slam", t >= T.Slam, function() hitAnim() hitFx() end)
-			once("impact", t >= T.Slam + CONFIG.RushSlamTime, function()
-				flags.impact = true
-				local params = RaycastParams.new()
-				params.FilterType = Enum.RaycastFilterType.Exclude
-				params.FilterDescendantsInstances = { char, ach }
-				local r = workspace:Raycast(root.Position + Vector3.new(0, 2, 0), Vector3.new(0, -12, 0), params)
-				if r then
-					groundBurst(r, 1.3)
-					pcall(breakGround, r, 1.3)
-				end
-				state.shake(2.2, 0.5)
-				if CONFIG.Effects then
-					for _, e in ipairs(ANIMS.Rush.impactFx or {}) do
-						pcall(spawnFx, e, ach, aroot)
-					end
-				end
-				finish()
-			end)
-		end)
-	end
-
-	-- resultado do meu golpe: efeito no personagem do outro (so voce ve, igual o resto do script)
 	local function onRes(ev)
 		local _, vchar, vroot = plrChar(ev.from)
 		if not ev.blocked and state.hitStop then
@@ -20854,26 +20328,6 @@ end
 		if not c or not ANIMS[ev.name] then return end
 		playNpcAnim(c, ev.name)
 		if aroot then remoteFx(ev.name, c, aroot) end
-		if ev.name == "CrushingBlow" and aroot then
-			for _, st in ipairs({ CONFIG.CrushSlam1, CONFIG.CrushSlam2 }) do
-				task.delay(st, function()
-					if not aroot.Parent then return end
-					if os.clock() - (crushedBy[ev.from] or -10) < 3 then return end -- quem foi agarrado ja faz o proprio efeito
-					local arm = state.findPart(c, "Right Arm")
-					local pos = arm and (arm.CFrame * CFrame.new(0, -1.4, 0)).Position or aroot.Position
-					local params = RaycastParams.new()
-					params.FilterType = Enum.RaycastFilterType.Exclude
-					params.FilterDescendantsInstances = { c }
-					local r = workspace:Raycast(pos + Vector3.new(0, 3, 0), Vector3.new(0, -12, 0), params)
-					if r then
-						groundBurst(r, 0.5)
-						breakGround(r, 1)
-					else
-						kickCamera(1.5)
-					end
-				end)
-			end
-		end
 	end
 
 
@@ -20899,14 +20353,7 @@ end
 		post({ t = "npcrag", path = model:GetFullName(), p = { r.Position.X, r.Position.Y, r.Position.Z },
 			push = push and { push.X, push.Y, push.Z } or nil, perm = permanent and true or false })
 	end
-	PVP.aura = function(dur) if peerNear() then post({ t = "aura", dur = dur }) end end
 	PVP.boom = function(pos, scale) if peerNear() then post({ t = "boom", p = { pos.X, pos.Y, pos.Z }, scale = scale }) end end
-	PVP.fugaFx = function(t, base)
-		if not peerNear() then return end
-		post({ t = "fugafx", base = { base.X, base.Y, base.Z },
-			p = { t.part.Position.X, t.part.Position.Y, t.part.Position.Z },
-			path = (t.kind == "npc") and t.model:GetFullName() or nil, uid = t.plr and t.plr.UserId or nil })
-	end
 
 	N.pathCache = {}
 	function N.resolveModel(path, pos)
@@ -21003,10 +20450,6 @@ end
 		pcall(ragdollNpc, model, state.stubHum(model), mr, push, ev.perm)
 		state.noEcho = false
 	end
-	function N.onAura(ev)
-		local _, c, r = plrChar(ev.from)
-		if c and r then pcall(state.ultAura, c, r, ev.dur) end
-	end
 	function N.onBoom(ev)
 		if type(ev.p) ~= "table" then return end
 		local pos = Vector3.new(ev.p[1], ev.p[2], ev.p[3])
@@ -21021,22 +20464,11 @@ end
 		local root = bodyPart(lp.Character)
 		if root then state.shake(math.clamp(2.2 - (root.Position - pos).Magnitude / 40, 0.3, 2.2), 0.4) end
 	end
-	function N.onFugaFx(ev)
-		if type(ev.base) ~= "table" then return end
-		pcall(state.beamColumn, Vector3.new(ev.base[1], ev.base[2], ev.base[3]), CONFIG.FugaHeight * 2.6, CONFIG.FugaRise + CONFIG.FugaStay)
-		if ev.path then
-			local model = N.resolveModel(ev.path, ev.p and Vector3.new(ev.p[1], ev.p[2], ev.p[3]))
-			if N.isNpcModel(model) then pcall(state.blacken, model, CONFIG.FugaBlackTime) end
-		elseif ev.uid and ev.uid ~= me then
-			local plr = Players:GetPlayerByUserId(ev.uid)
-			if plr and plr.Character then pcall(state.blacken, plr.Character, CONFIG.FugaBlackTime) end
-		end
-	end
 	function N.onAnimStop(ev)
 		local _, c = plrChar(ev.from)
 		if c then pcall(state.stopAnim, c) end
 	end
-	state.net = { animstop = N.onAnimStop, npc = N.onNpc, npcend = N.onNpcEnd, npcanim = N.onNpcAnim, npcrag = N.onNpcRag, aura = N.onAura, boom = N.onBoom, fugafx = N.onFugaFx }
+	state.net = { animstop = N.onAnimStop, npc = N.onNpc, npcend = N.onNpcEnd, npcanim = N.onNpcAnim, npcrag = N.onNpcRag, boom = N.onBoom }
 	end
 
 	local function handle(ev)
@@ -21058,21 +20490,18 @@ end
 		if ev.t == "hit" then onHit(ev)
 		elseif ev.t == "res" then onRes(ev)
 		elseif ev.t == "anim" then onAnim(ev)
-		elseif ev.t == "manji" then onManji(ev)
-		elseif ev.t == "crush" then onCrush(ev)
-		elseif ev.t == "cursed" then onCursed(ev)
 		elseif ev.t == "impact" then onImpact(ev)
-		elseif ev.t == "domain" and PVP.onDomain then PVP.onDomain(ev)
-		elseif ev.t == "fuga" then onFuga(ev)
-		elseif ev.t == "rush" then onRush(ev)
+		elseif ev.t == "g" then if state.gojoNet then state.gojoNet.receive(ev) end
+		elseif ev.t == "crush" or ev.t == "cursed" or ev.t == "rush" or ev.t == "fuga" or ev.t == "manji" then -- a Gojo player used an ability on me: stun
+			if ev.to == me and state.gojoNet then state.gojoNet.stun(1.5) end
+		elseif ev.t == "domain" then -- Gojo domain: stun if I am inside
+			if type(ev.p) == "table" and state.gojoNet then state.gojoNet.stunNear(Vector3.new(ev.p[1], ev.p[2], ev.p[3]), 40) end
 		elseif ev.t == "animstop" then state.net.animstop(ev)
 		elseif ev.t == "npc" then state.net.npc(ev)
 		elseif ev.t == "npcend" then state.net.npcend(ev)
 		elseif ev.t == "npcanim" then state.net.npcanim(ev)
 		elseif ev.t == "npcrag" then state.net.npcrag(ev)
-		elseif ev.t == "aura" then state.net.aura(ev)
-		elseif ev.t == "boom" then state.net.boom(ev)
-		elseif ev.t == "fugafx" then state.net.fugafx(ev) end
+		elseif ev.t == "boom" then state.net.boom(ev) end
 	end
 
 	-- destrava estados presos (acao que nunca terminou, queda segura, Animator sumido, cooldowns absurdos)
