@@ -3958,6 +3958,9 @@ local CONFIG = {
 	HitCone = 0.1,           -- 1 = so bem na frente, 0 = meia-lua, -1 = ao redor
 	Knockback = 45,
 	SlamSpeed = 110,         -- velocidade com que o M1 do ar joga o NPC no chao
+	LagReduce = true,        -- reduz lag SEM mexer no tamanho/quantidade das particulas: luzes dos efeitos sem sombra; com FPS baixo nao desenha efeitos de jogadores longe
+	LagFps = 40,             -- abaixo desse FPS o modo anti-lag liga sozinho
+	GroundFx = false,        -- pedrinhas / poeira / pedacos de chao que o SCRIPT cria no impacto de M1 e nas batidas no chao (true = liga de volta)
 	Pebbles = 16,            -- pedrinhas que voam quando o NPC bate no chao (0 = desliga)
 	CameraFollow = true,     -- camera segue a cabeca (balanco das anims)
 	CameraFollowStrength = 1,
@@ -23924,9 +23927,22 @@ local function fxMount(char, root, m, follow, groundPos)
 	return att, p
 end
 
+do -- LagGuard: measures the frame rate. state.lagMode = true while it is low (CONFIG.LagFps)
+	local acc, n = 0, 0
+	track(RunService.Heartbeat:Connect(function(dt)
+		acc += dt
+		n += 1
+		if acc >= 1 then
+			state.lagMode = CONFIG.LagReduce ~= false and (n / acc) < (CONFIG.LagFps or 40)
+			acc, n = 0, 0
+		end
+	end))
+end
 local function fxSetProps(inst, props)
 	for _, kv in ipairs(props) do
-		pcall(function() inst[kv[1]] = kv[2] end)
+		local k, v = kv[1], kv[2]
+		if k == "Shadows" and CONFIG.LagReduce ~= false then v = false end -- light shadows are very expensive and barely visible
+		pcall(function() inst[k] = v end)
 	end
 end
 
@@ -24227,7 +24243,7 @@ local function play(name, onDone, layer)
 
 	cur.conn = RunService.Heartbeat:Connect(function(dt)
 		if current == cur then
-			step(cur, dt)
+			step(cur, math.min(dt, 1 / 20)) -- lag spike = no pose jump
 			if ovApply then ovApply() end -- block por cima do walk/run, sempre depois da anim
 		end
 	end)
@@ -24797,7 +24813,7 @@ end
 local function groundBurst(r, scale)
 	scale = scale or 1
 	kickCamera(1.5 * scale)
-	if (CONFIG.Pebbles or 0) <= 0 then return end
+	if CONFIG.GroundFx == false or (CONFIG.Pebbles or 0) <= 0 then return end
 	local s = math.clamp(scale, 0.3, 2.2)
 	local TweenService = game:GetService("TweenService")
 	local rng = Random.new()
@@ -24837,6 +24853,7 @@ end
 -- chao quebrado v4: so pedacos de chao de verdade (sem ancora, com fisica) que sobem, ficam flutuando e caem
 local function breakGround(r, scale)
 	scale = scale or 1
+	if CONFIG.GroundFx == false then return end
 	local s = math.clamp(scale, 0.3, 2.2)
 	local TweenService = game:GetService("TweenService")
 	local rng = Random.new()
@@ -25155,7 +25172,13 @@ end
 local function punch(forced)
 	local now = os.clock()
 	local dashing = (current ~= nil and DASH_ANIMS[current.name] == true) or forced == "dash"
-	if (actionBusy() and not dashing) or now < state.punchLockedUntil then return end
+	if (actionBusy() and not dashing) or now < state.punchLockedUntil then
+		-- input buffer: M1 pressed while the previous punch is still playing = the next punch comes out right after it
+		if now >= state.punchLockedUntil and current and current.layer == "action" and (string.sub(current.name, 1, 5) == "Punch" or current.name == "AirSkill") then
+			state.m1Buffer = now
+		end
+		return
+	end
 	-- dash M1: o dash continua e o soco sai so no ultimo instante dele
 	if dashing and forced ~= "dash" then
 		if state.dashM1Pending then return end
@@ -25192,8 +25215,13 @@ local function punch(forced)
 			state.punchLockedUntil = state.lastPunchEnd + CONFIG.ComboEndCooldown
 		end
 		refreshAir()
+		if state.m1Buffer and os.clock() - state.m1Buffer < 0.3 then
+			state.m1Buffer = nil
+			task.defer(punch)
+		end
 	end, "action")
 	if started then
+		state.m1Buffer = nil
 		state.combo = (idx % 4) + 1
 		if dashing and current then
 			current.hitKind = "DashM1"
@@ -29111,6 +29139,10 @@ end
 						if not CONFIG.Sounds then return end
 					elseif not CONFIG.Effects then
 						return
+					end
+					if e.kind ~= "sfx" and state.lagMode then -- low FPS: skip the visual effects of players far from the camera
+						local cam = workspace.CurrentCamera
+						if cam and (root.Position - cam.CFrame.Position).Magnitude > 70 then return end
 					end
 					local ok, err = pcall(spawnFx, e, root.Parent, root)
 					if not ok then warn("[Gojo FX] ignored:", err) end
